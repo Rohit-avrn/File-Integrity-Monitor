@@ -143,6 +143,22 @@ def initialize(directory, baseline):
     print(f"Files recorded: {len(hashes)}")
     print(f"Baseline location: {baseline_path}")
 
+
+def log_events(events):
+    """Append security events to a JSON Lines log."""
+
+    if not events:
+        return
+
+    log_directory = Path("logs")
+    log_directory.mkdir(parents=True, exist_ok=True)
+
+    log_file = log_directory / "events.jsonl"
+
+    with log_file.open("a", encoding="utf-8") as file:
+        for event in events:
+            file.write(json.dumps(event) + "\n")
+
 def monitor(directory, baseline):
     root, baseline_path = validate_paths(directory, baseline)
 
@@ -192,6 +208,46 @@ def monitor(directory, baseline):
         print("Deletion detection was suppressed.")
         for error in errors:
             print(f"    ERROR: {error}")
+
+
+    # Create security event records
+    events = []
+
+    for path in added:
+        events.append({
+            "event": "FILE_ADDED",
+            "file": path,
+            "timestamp": current_time(),
+            "previous_hash": None,
+            "current_hash": new_hashes[path]
+        })
+
+    for path in modified:
+        events.append({
+            "event": "FILE_MODIFIED",
+            "file": path,
+            "timestamp": current_time(),
+            "previous_hash": old_hashes[path],
+            "current_hash": new_hashes[path]
+        })
+
+    for path in deleted:
+        events.append({
+            "event": "FILE_DELETED",
+            "file": path,
+            "timestamp": current_time(),
+            "previous_hash": old_hashes[path],
+            "current_hash": None
+        })
+
+    if not errors:
+        try:
+            log_events(events)
+            if events:
+                print(f"\n[LOG] Recorded {len(events)} security events.")
+        except OSError as error:
+            print(f"\n[!] Could not write event log: {error}")
+
 
     if not added and not modified and not deleted and not errors:
         print("\n[OK] No integrity changes detected.")
