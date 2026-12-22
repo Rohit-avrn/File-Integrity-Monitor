@@ -1,5 +1,5 @@
 
-# Python virtual environment
+# Python virtual environments
 venv/
 .venv/
 
@@ -7,9 +7,11 @@ venv/
 __pycache__/
 *.py[cod]
 
-# Local baseline data
+# Local baseline data and generated files
 data/*.json
 data/*.tmp
+data/*.db
+data/*.sig
 
 # Logs
 logs/*
@@ -21,6 +23,7 @@ test_files/
 # Environment variables and secrets
 .env
 .env.*
+.fim_secret_key
 
 # IDE files
 .vscode/

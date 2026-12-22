@@ -4,6 +4,10 @@ import hashlib
 import json
 import os
 import sys
+import sqlite3
+import database
+import baseline_protection
+
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -11,11 +15,13 @@ CHUNK_SIZE = 1024 * 1024
 ALGORITHM = "sha256"
 BASELINE_VERSION = 1
 
+
 def current_time():
     return datetime.now(timezone.utc).isoformat()
 
+
 def calculate_hash(file_path):
-    """Calculate SHA-256 hash without loading the whole file into memory."""
+    """Calculate SHA-256 hash without loading the whole file."""
 
     before = file_path.stat()
     sha256 = hashlib.sha256()
@@ -36,6 +42,7 @@ def calculate_hash(file_path):
 
     return sha256.hexdigest()
 
+
 def validate_paths(directory, baseline):
     root = directory.resolve()
     baseline_path = baseline.resolve()
@@ -50,8 +57,9 @@ def validate_paths(directory, baseline):
 
     return root, baseline_path
 
+
 def scan_directory(root):
-    """Return file hashes and any scanning errors."""
+    """Return file hashes and scanning errors."""
 
     hashes = {}
     errors = []
@@ -60,12 +68,13 @@ def scan_directory(root):
         errors.append(str(error))
 
     for current_root, directories, filenames in os.walk(
-        root, topdown=True, followlinks=False,
+        root,
+        topdown=True,
+        followlinks=False,
         onerror=handle_walk_error
     ):
         current_path = Path(current_root)
 
-        # Do not follow symbolic-link directories.
         directories[:] = [
             name for name in directories
             if not (current_path / name).is_symlink()
@@ -86,8 +95,9 @@ def scan_directory(root):
 
     return hashes, errors
 
+
 def save_baseline(path, root, hashes):
-    """Save baseline using an atomic file replacement."""
+    """Save baseline using atomic file replacement."""
 
     data = {
         "version": BASELINE_VERSION,
@@ -110,6 +120,7 @@ def save_baseline(path, root, hashes):
         if temporary_path.exists():
             temporary_path.unlink()
 
+
 def load_baseline(path):
     with path.open("r", encoding="utf-8") as file:
         data = json.load(file)
@@ -125,6 +136,7 @@ def load_baseline(path):
 
     return data
 
+
 def initialize(directory, baseline):
     root, baseline_path = validate_paths(directory, baseline)
 
@@ -138,10 +150,18 @@ def initialize(directory, baseline):
 
     save_baseline(baseline_path, root, hashes)
 
+    # Sign the newly created trusted baseline.
+    baseline_protection.generate_signature()
+
+    database.create_tables()
+    database.sync_file_records(hashes)
+
     print("\nBaseline created successfully!")
     print(f"Monitored directory: {root}")
     print(f"Files recorded: {len(hashes)}")
     print(f"Baseline location: {baseline_path}")
+    print("[SECURITY] Baseline HMAC signature generated.")
+    print("[DATABASE] File records synchronized with SQLite.")
 
 
 def log_events(events):
@@ -159,11 +179,59 @@ def log_events(events):
         for event in events:
             file.write(json.dumps(event) + "\n")
 
+
+def detect_renames(added, deleted, old_hashes, new_hashes):
+    """Identify unambiguous renames using matching SHA-256 hashes."""
+
+    old_by_hash = {}
+    new_by_hash = {}
+
+    for path in deleted:
+        digest = old_hashes[path]
+        old_by_hash.setdefault(digest, []).append(path)
+
+    for path in added:
+        digest = new_hashes[path]
+        new_by_hash.setdefault(digest, []).append(path)
+
+    renames = []
+
+    for digest in old_by_hash.keys() & new_by_hash.keys():
+        old_paths = old_by_hash[digest]
+        new_paths = new_by_hash[digest]
+
+        if len(old_paths) == 1 and len(new_paths) == 1:
+            renames.append((old_paths[0], new_paths[0]))
+
+    renamed_old = {old for old, new in renames}
+    renamed_new = {new for old, new in renames}
+
+    remaining_deleted = [
+        path for path in deleted if path not in renamed_old
+    ]
+
+    remaining_added = [
+        path for path in added if path not in renamed_new
+    ]
+
+    return renames, remaining_added, remaining_deleted
+
+
 def monitor(directory, baseline):
     root, baseline_path = validate_paths(directory, baseline)
 
     if not baseline_path.is_file():
         raise FileNotFoundError("Baseline not found. Initialize first.")
+
+    # Verify authenticity BEFORE loading or using the baseline.
+    print("\n[SECURITY] Verifying baseline authenticity...")
+
+    if not baseline_protection.verify_signature():
+        raise ValueError(
+            "Baseline verification failed. Scan aborted."
+        )
+
+    print("[SECURITY] Baseline verification successful.")
 
     original = load_baseline(baseline_path)
 
@@ -177,18 +245,23 @@ def monitor(directory, baseline):
     new_files = set(new_hashes)
 
     added = sorted(new_files - old_files)
+
     modified = sorted(
         path for path in old_files & new_files
         if old_hashes[path] != new_hashes[path]
     )
 
-    # Avoid false deletion reports if any files could not be scanned.
     deleted = []
+    renames = []
+
     if not errors:
         deleted = sorted(old_files - new_files)
 
-    print("\n========== FILE INTEGRITY REPORT ==========")
+        renames, added, deleted = detect_renames(
+            added, deleted, old_hashes, new_hashes
+        )
 
+    print("\n========== FILE INTEGRITY REPORT ==========")
     print(f"\nFiles currently scanned: {len(new_hashes)}")
 
     print(f"\n[+] Added: {len(added)}")
@@ -203,14 +276,17 @@ def monitor(directory, baseline):
     for path in deleted:
         print(f"    {path}")
 
+    print(f"\n[>] Renamed: {len(renames)}")
+    for old_path, new_path in renames:
+        print(f"    {old_path} -> {new_path}")
+
     if errors:
         print("\n[!] SCAN INCOMPLETE")
         print("Deletion detection was suppressed.")
+
         for error in errors:
             print(f"    ERROR: {error}")
 
-
-    # Create security event records
     events = []
 
     for path in added:
@@ -240,35 +316,59 @@ def monitor(directory, baseline):
             "current_hash": None
         })
 
+    for old_path, new_path in renames:
+        events.append({
+            "event": "FILE_RENAMED",
+            "old_file": old_path,
+            "new_file": new_path,
+            "timestamp": current_time(),
+            "sha256": new_hashes[new_path]
+        })
+
     if not errors:
         try:
             log_events(events)
+
+            for event in events:
+                database.log_security_event(event)
+
+            database.sync_file_records(new_hashes)
+
             if events:
                 print(f"\n[LOG] Recorded {len(events)} security events.")
-        except OSError as error:
-            print(f"\n[!] Could not write event log: {error}")
+                print("[DATABASE] SQLite updated successfully.")
+            else:
+                print("\n[OK] No integrity changes detected.")
+                print("[DATABASE] File records synchronized.")
 
-
-    if not added and not modified and not deleted and not errors:
-        print("\n[OK] No integrity changes detected.")
+        except (OSError, sqlite3.Error) as error:
+            print(f"\n[!] Storage error: {error}")
 
     print("\n===========================================")
+
 
 def main():
     parser = argparse.ArgumentParser(
         description="SHA-256 File Integrity Monitoring System"
     )
 
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(
+        dest="command",
+        required=True
+    )
 
     for command in ("init", "scan"):
         subparser = commands.add_parser(command)
+
         subparser.add_argument(
-            "--directory", required=True,
+            "--directory",
+            required=True,
             help="Directory to monitor"
         )
+
         subparser.add_argument(
-            "--baseline", required=True,
+            "--baseline",
+            required=True,
             help="Path to the baseline JSON file"
         )
 
@@ -286,9 +386,10 @@ def main():
                 Path(args.baseline)
             )
 
-    except (OSError, ValueError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError) as error:
         print(f"\nERROR: {error}", file=sys.stderr)
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
